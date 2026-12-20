@@ -1,0 +1,7 @@
+This repository contains build scripts and configuration for producing FFmpeg binaries.
+
+The build scripts in this repository are provided under the MIT License; see LICENSE.
+
+FFmpeg and x264 source code and the resulting binaries retain their own licenses.
+The release archives include the corresponding source snapshots and license notices.
+FFmpeg is not affiliated with or endorsing this project.

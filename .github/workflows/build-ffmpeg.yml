@@ -1,0 +1,250 @@
+name: Build FFmpeg
+
+on:
+  push:
+    tags:
+      - "ffmpeg-v*"
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: "FFmpeg version (must match config/ffmpeg-version.txt)"
+        required: true
+        default: "9.1"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-sources:
+    name: Verify upstream sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate the requested FFmpeg version
+        id: version
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.ffmpeg_version }}
+        run: |
+          set -euo pipefail
+          configured="$(tr -d '[:space:]' < config/ffmpeg-version.txt)"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            requested="${GITHUB_REF_NAME#ffmpeg-v}"
+          else
+            requested="$REQUESTED_VERSION"
+          fi
+          [[ "$requested" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "Invalid version: $requested" >&2; exit 1; }
+          [[ "$requested" == "$configured" ]] || {
+            echo "Requested version ($requested) differs from config/ffmpeg-version.txt ($configured)." >&2
+            exit 1
+          }
+          echo "version=$requested" >> "$GITHUB_OUTPUT"
+          echo "Building FFmpeg $requested"
+      - name: Verify FFmpeg signature and fetch pinned x264 source
+        run: bash scripts/create-source-bundle.sh "${{ steps.version.outputs.version }}" "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: dist/ffmpeg-${{ steps.version.outputs.version }}-sources.tar.xz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Linux ${{ matrix.arch }}
+    needs: prepare-sources
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            artifact: ffmpeg-package-linux-x86_64
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            artifact: ffmpeg-package-linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and X11 capture test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake build-essential binutils ca-certificates curl git \
+            libtool make nasm patchelf pax-utils pkg-config xz-utils xvfb \
+            libxcb1-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-xfixes0-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: _source
+      - name: Build, test X11 capture and package recursive dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _source/unpacked dist
+          tar -xJf "_source/ffmpeg-${{ needs.prepare-sources.outputs.version }}-sources.tar.xz" -C _source/unpacked
+          bash scripts/build-unix.sh linux "${{ needs.prepare-sources.outputs.version }}" _source/unpacked "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/ffmpeg-${{ needs.prepare-sources.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Windows ${{ matrix.arch }}
+    needs: prepare-sources
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-2022
+            msystem: UCRT64
+            mingw_prefix: /ucrt64
+            install: >-
+              base-devel git make zip xz
+              mingw-w64-ucrt-x86_64-toolchain
+              mingw-w64-ucrt-x86_64-nasm
+              mingw-w64-ucrt-x86_64-pkgconf
+            artifact: ffmpeg-package-windows-x86_64
+          - arch: arm64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            mingw_prefix: /clangarm64
+            install: >-
+              base-devel git make zip xz
+              mingw-w64-clang-aarch64-toolchain
+              mingw-w64-clang-aarch64-nasm
+              mingw-w64-clang-aarch64-pkgconf
+            artifact: ffmpeg-package-windows-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: ${{ matrix.install }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: _source
+      - name: Build and test Windows capture device
+        shell: msys2 {0}
+        env:
+          MINGW_PREFIX: ${{ matrix.mingw_prefix }}
+        run: |
+          set -euo pipefail
+          mkdir -p _source/unpacked dist
+          tar -xJf "_source/ffmpeg-${{ needs.prepare-sources.outputs.version }}-sources.tar.xz" -C _source/unpacked
+          bash scripts/build-windows.sh "${{ needs.prepare-sources.outputs.version }}" _source/unpacked "$GITHUB_WORKSPACE/dist" "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/ffmpeg-${{ needs.prepare-sources.outputs.version }}-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: macOS ${{ matrix.arch }}
+    needs: prepare-sources
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: macos-15-intel
+            artifact: ffmpeg-package-macos-x86_64
+          - arch: arm64
+            runner: macos-15
+            artifact: ffmpeg-package-macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: brew install nasm pkg-config
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: _source
+      - name: Build and test AVFoundation and VideoToolbox support
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _source/unpacked dist
+          tar -xJf "_source/ffmpeg-${{ needs.prepare-sources.outputs.version }}-sources.tar.xz" -C _source/unpacked
+          bash scripts/build-unix.sh macos "${{ needs.prepare-sources.outputs.version }}" _source/unpacked "$GITHUB_WORKSPACE/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/ffmpeg-${{ needs.prepare-sources.outputs.version }}-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Verify packages and publish release
+    if: startsWith(github.ref, 'refs/tags/ffmpeg-v')
+    needs:
+      - prepare-sources
+      - build-linux
+      - build-windows
+      - build-macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ffmpeg-package-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: dist
+      - name: Create release manifest and build-recipe source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/create-manifest.py --version "${{ needs.prepare-sources.outputs.version }}" --directory dist
+          git archive --format=tar.gz --prefix="oculix-ffmpeg-builder-${{ needs.prepare-sources.outputs.version }}/" "$GITHUB_SHA" \
+            > "dist/oculix-ffmpeg-builder-${{ needs.prepare-sources.outputs.version }}-build-scripts.tar.gz"
+          cat > dist/SOURCE-CODE.txt <<INFO
+          OculiX FFmpeg Builder release source record
+          FFmpeg version: ${{ needs.prepare-sources.outputs.version }}
+          FFmpeg official source: https://ffmpeg.org/releases/ffmpeg-${{ needs.prepare-sources.outputs.version }}.tar.xz
+          x264 commit: $(tar -xOf "dist/ffmpeg-${{ needs.prepare-sources.outputs.version }}-sources.tar.xz" SOURCE-INFO.txt | sed -n 's/^x264 commit: //p')
+          FFmpeg signature: verified against the official FFmpeg release signing key.
+          Build scripts: attached oculix-ffmpeg-builder-${{ needs.prepare-sources.outputs.version }}-build-scripts.tar.gz
+          License notices: included inside each platform package.
+          INFO
+          (cd dist && sha256sum ffmpeg-* manifest.json SOURCE-CODE.txt oculix-ffmpeg-builder-*-build-scripts.tar.gz > SHA256SUMS.txt)
+      - name: Publish public FFmpeg release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: FFmpeg ${{ needs.prepare-sources.outputs.version }} (OculiX builds)
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/ffmpeg-*
+            dist/manifest.json
+            dist/SHA256SUMS.txt
+            dist/SOURCE-CODE.txt
+            dist/oculix-ffmpeg-builder-*-build-scripts.tar.gz
